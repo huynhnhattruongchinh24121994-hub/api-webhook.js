@@ -1,0 +1,109 @@
+
+const crypto = require("crypto");
+
+const LINE_API = "https://api.line.me/v2/bot/message/reply";
+
+function verifySignature(body, signature, secret) {
+  if (!secret || !signature) return false;
+
+  const hash = crypto
+    .createHmac("sha256", secret)
+    .update(body)
+    .digest("base64");
+
+  const a = Buffer.from(hash);
+  const b = Buffer.from(signature);
+
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+async function replyMessage(replyToken, text) {
+  const token = process.env.LINE_CHANNEL_ACCESS_TOKEN;
+
+  if (!token || !replyToken) return;
+
+  await fetch(LINE_API, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`
+    },
+    body: JSON.stringify({
+      replyToken,
+      messages: [{ type: "text", text }]
+    })
+  });
+}
+
+async function saveConfirmation(event, taskId) {
+  const url = process.env.SUPABASE_URL;
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  if (!url || !key) {
+    console.log("Chua cau hinh Supabase");
+    return;
+  }
+
+  const response = await fetch(
+    `${url}/rest/v1/task_confirmations`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        apikey: key,
+        Authorization: `Bearer ${key}`,
+        Prefer: "resolution=merge-duplicates"
+      },
+      body: JSON.stringify({
+        task_id: taskId,
+        user_id: event.source?.userId || null,
+        group_id: event.source?.groupId || null,
+        confirmed_at: new Date().toISOString(),
+        status: "read"
+      })
+    }
+  );
+
+  if (!response.ok) {
+    console.error("Loi luu xac nhan:", await response.text());
+  }
+}
+
+module.exports = async function handler(req, res) {
+  if (req.method !== "POST") {
+    return res.status(405).send("Method Not Allowed");
+  }
+
+  const signature = req.headers["x-line-signature"];
+  const secret = process.env.LINE_CHANNEL_SECRET;
+
+  const rawBody =
+    typeof req.body === "string"
+      ? req.body
+      : JSON.stringify(req.body || {});
+
+  if (!verifySignature(rawBody, signature, secret)) {
+    return res.status(401).send("Invalid signature");
+  }
+
+  const events = req.body?.events || [];
+
+  for (const event of events) {
+    if (event.type === "postback") {
+      const params = new URLSearchParams(event.postback?.data || "");
+      const action = params.get("action");
+      const taskId = params.get("task_id");
+
+      if (action === "read" && taskId) {
+        await saveConfirmation(event, taskId);
+
+        await replyMessage(
+          event.replyToken,
+          "Da ghi nhan ban da doc cong viec. Cam on ban!"
+        );
+      }
+    }
+  }
+
+  return res.status(200).json({ success: true });
+};
